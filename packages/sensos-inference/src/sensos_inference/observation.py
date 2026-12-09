@@ -64,6 +64,7 @@ _LLAMA_HIDDEN_DIMENSION = 4096
 #: record has its own keys (the mlx keys are never filled into a cuda record).
 _RUNTIME_KEYS_MLX = ("backend", "mlx", "mlx_lm", "device")
 _RUNTIME_KEYS_CUDA = ("backend", "torch", "transformers", "cuda", "device")
+_PROMPT_FORMATS = ("plain", "chat_template")
 _FAILED_KINDS = ("load_failed", "generate_failed", "eos_missing")
 
 # Same text as the providers' own row-rule descriptions (``llama31_mlx_capture.ROW_RULE``,
@@ -301,6 +302,33 @@ class CaptureProvenance:
     max_tokens: int
     chat_template_kwargs: Mapping[str, Any] = field(default_factory=_empty_mapping)
     eos_ids: tuple[int, ...] | None
+    prompt_format: str | None = None
+    tokenizer_revision: str | None = None
+    input_token_ids_sha256: str | None = None
+    add_generation_prompt: bool | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Plain dict for serialization; optional prompt-mode fields are omitted when ``None``."""
+        out: dict[str, Any] = {
+            "model_ref": self.model_ref,
+            "revision": self.revision,
+            "weights_sha256": self.weights_sha256,
+            "tokenizer_sha256": self.tokenizer_sha256,
+            "chat_template_sha256": self.chat_template_sha256,
+            "special_tokens_in": self.special_tokens_in,
+            "prompt_ids_sha256": self.prompt_ids_sha256,
+            "gen_token_ids_sha256": self.gen_token_ids_sha256,
+            "runtime": dict(self.runtime),
+            "sampler": dict(self.sampler),
+            "max_tokens": self.max_tokens,
+            "chat_template_kwargs": dict(self.chat_template_kwargs),
+            "eos_ids": self.eos_ids,
+        }
+        for key in ("prompt_format", "tokenizer_revision", "input_token_ids_sha256", "add_generation_prompt"):
+            value = getattr(self, key)
+            if value is not None:
+                out[key] = value
+        return out
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -594,7 +622,7 @@ def _check_runtime(runtime: object) -> list[ObservationIssue]:
     return []
 
 
-def _check_provenance(prov: object) -> list[ObservationIssue]:
+def _check_provenance(prov: object, *, adapter: object = None) -> list[ObservationIssue]:
     if not isinstance(prov, CaptureProvenance):
         return [_issue("OBS_PROV", "provenance", "expected CaptureProvenance")]
     out: list[ObservationIssue] = []
@@ -608,6 +636,27 @@ def _check_provenance(prov: object) -> list[ObservationIssue]:
         value = getattr(prov, name)
         if not (isinstance(value, str) and _SHA256.fullmatch(value)):
             out.append(_issue("OBS_PROV", f"provenance.{name}", "must be 64 lowercase hex characters"))
+    if prov.prompt_format is not None and (
+        not isinstance(prov.prompt_format, str) or prov.prompt_format not in _PROMPT_FORMATS
+    ):
+        out.append(_issue("OBS_PROV", "provenance.prompt_format", f"must be None or one of {_PROMPT_FORMATS}"))
+    if prov.input_token_ids_sha256 is not None and not (
+        isinstance(prov.input_token_ids_sha256, str) and _SHA256.fullmatch(prov.input_token_ids_sha256)
+    ):
+        out.append(
+            _issue("OBS_PROV", "provenance.input_token_ids_sha256", "must be None or 64 lowercase hex characters")
+        )
+    if prov.tokenizer_revision is not None and (
+        not isinstance(prov.tokenizer_revision, str) or not prov.tokenizer_revision
+    ):
+        out.append(_issue("OBS_PROV", "provenance.tokenizer_revision", "must be None or a non-empty string"))
+    if prov.add_generation_prompt is not None and type(prov.add_generation_prompt) is not bool:
+        out.append(_issue("OBS_PROV", "provenance.add_generation_prompt", "must be None or a bool"))
+    if adapter == _HF_CUDA_ADAPTER:
+        if prov.prompt_format is None:
+            out.append(_issue("OBS_PROV", "provenance.prompt_format", "must be set for hf-cuda-capture"))
+        if prov.input_token_ids_sha256 is None:
+            out.append(_issue("OBS_PROV", "provenance.input_token_ids_sha256", "must be set for hf-cuda-capture"))
     out.extend(_check_runtime(prov.runtime))
     if type(prov.max_tokens) is not int or prov.max_tokens < 0:
         out.append(_issue("OBS_PROV", "provenance.max_tokens", "must be an int >= 0"))
@@ -668,7 +717,7 @@ def validate_capture(capture: Any, capabilities: CaptureCapabilities | None = No
     if keyed["final_norm_applied"]:
         out.extend(_check_final_norm(points, c.final_norm_applied, False, "final_norm_applied"))
 
-    provenance_issues = _check_provenance(c.provenance)
+    provenance_issues = _check_provenance(c.provenance, adapter=c.adapter)
     out.extend(provenance_issues)
     if isinstance(c.provenance, CaptureProvenance):
         for name, ids in (("prompt_ids_sha256", c.prompt_ids), ("gen_token_ids_sha256", c.token_ids)):
@@ -924,6 +973,10 @@ def _build_provenance(
         max_tokens=getattr(result, "max_tokens", None),  # type: ignore[arg-type]
         chat_template_kwargs=kwargs,
         eos_ids=eos_ids,
+        prompt_format=getattr(result, "prompt_format", None) if cuda else None,
+        tokenizer_revision=getattr(result, "tokenizer_revision", None) if cuda else None,
+        input_token_ids_sha256=getattr(result, "input_token_ids_sha256", None) if cuda else None,
+        add_generation_prompt=getattr(result, "add_generation_prompt", None) if cuda else None,
     )
 
 

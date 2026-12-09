@@ -386,6 +386,107 @@ def test_semantic_compatibility_with_qwen35_row_rule() -> None:
         assert cuda_cap.states[pt].shape == qwen_cap.states[pt].shape == (len(cuda_cap.token_ids), D)
 
 
+# ---- CaptureProvenance promotion & MLX byte-identity -------------------------------------------
+
+
+def test_cuda_capture_provenance_has_promoted_fields() -> None:
+    chat_adapter = _adapter([1, 2, EOS])
+    _with_runtime(chat_adapter._provider)
+    req = obs.CaptureRequest(points=("final_norm",), max_tokens=4)
+    chat_cap = chat_adapter.capture(
+        [{"role": "user", "content": "x"}], req, model_build_id="b", compute_environment="e"
+    )
+    assert chat_cap.provenance.prompt_format == "chat_template"
+    assert chat_cap.provenance.tokenizer_revision == "tok-rev-1"
+    assert chat_cap.provenance.input_token_ids_sha256 == chat_cap.provenance.prompt_ids_sha256
+    assert chat_cap.provenance.add_generation_prompt is True
+
+    plain_adapter = HfCudaAdapter(
+        _provider([1, EOS], model_kind="base"), n_layers=N_LAYERS, dimension=D
+    )
+    plain_cap = plain_adapter.capture_plain("hello", req, model_build_id="b", compute_environment="e")
+    assert plain_cap.provenance.prompt_format == "plain"
+    assert plain_cap.provenance.tokenizer_revision == "tok-rev-1"
+    assert plain_cap.provenance.input_token_ids_sha256 == plain_cap.provenance.prompt_ids_sha256
+    assert plain_cap.provenance.add_generation_prompt is None
+    assert "add_generation_prompt" not in plain_cap.provenance.to_dict()
+
+
+def test_cuda_validate_capture_rejects_missing_or_invalid_promoted_fields() -> None:
+    adapter = _adapter([1, EOS])
+    _with_runtime(adapter._provider)
+    req = obs.CaptureRequest(points=("final_norm",), max_tokens=4)
+    cap = adapter.capture([{"role": "user", "content": "x"}], req, model_build_id="b", compute_environment="e")
+
+    for missing_field in ("prompt_format", "input_token_ids_sha256"):
+        broken_prov = dataclasses.replace(cap.provenance, **{missing_field: None})
+        broken_cap = dataclasses.replace(cap, provenance=broken_prov)
+        issues = obs.validate_capture(broken_cap)
+        assert any(i.code == "OBS_PROV" and missing_field in i.path for i in issues), (missing_field, issues)
+
+    bad_cases: list[tuple[str, Any]] = [
+        ("prompt_format", "invalid"),
+        ("input_token_ids_sha256", "not-hex"),
+        ("tokenizer_revision", ""),
+        ("add_generation_prompt", "true"),
+    ]
+    for field_name, bad_val in bad_cases:
+        broken_prov = dataclasses.replace(cap.provenance, **{field_name: bad_val})
+        broken_cap = dataclasses.replace(cap, provenance=broken_prov)
+        issues = obs.validate_capture(broken_cap)
+        assert any(i.code == "OBS_PROV" and field_name in i.path for i in issues), (field_name, issues)
+
+
+def test_mlx_provenance_passes_unchanged_and_serializes_byte_identically() -> None:
+    import json
+    from types import SimpleNamespace as NS
+
+    from sensos_inference.providers import qwen35_mlx_capture as qwen
+
+    qwen_res = NS(
+        ok=True,
+        prompt_ids=[5, 6, 7],
+        token_ids=[11, 12],
+        states={"final_norm": np.zeros((2, D), np.float32)},
+        finish_reason="eos",
+        model_ref="local/qwen",
+        revision="a" * 40,
+        row_rule=qwen.ROW_RULE_TEXT,
+        positions=[{"name": "final_norm", "kind": "final_norm", "layer": "final_norm", "row_rule": qwen.ROW_RULES["final_norm"]}],
+        hidden_size=D,
+        state_dtype="bfloat16",
+        sampler={"seed": 0},
+        max_tokens=8,
+        eos_ids=[EOS],
+    )
+    qwen_cap = obs.from_qwen35(qwen_res, model_build_id="b", compute_environment="e")
+    assert obs.validate_capture(qwen_cap) == []
+    assert qwen_cap.provenance.prompt_format is None
+    assert qwen_cap.provenance.tokenizer_revision is None
+    assert qwen_cap.provenance.input_token_ids_sha256 is None
+    assert qwen_cap.provenance.add_generation_prompt is None
+    for key in ("prompt_format", "tokenizer_revision", "input_token_ids_sha256", "add_generation_prompt"):
+        assert key not in qwen_cap.unknowns
+
+    serialized = json.dumps(qwen_cap.provenance.to_dict(), sort_keys=True)
+    legacy_13 = {
+        "model_ref": qwen_cap.provenance.model_ref,
+        "revision": qwen_cap.provenance.revision,
+        "weights_sha256": qwen_cap.provenance.weights_sha256,
+        "tokenizer_sha256": qwen_cap.provenance.tokenizer_sha256,
+        "chat_template_sha256": qwen_cap.provenance.chat_template_sha256,
+        "special_tokens_in": qwen_cap.provenance.special_tokens_in,
+        "prompt_ids_sha256": qwen_cap.provenance.prompt_ids_sha256,
+        "gen_token_ids_sha256": qwen_cap.provenance.gen_token_ids_sha256,
+        "runtime": dict(qwen_cap.provenance.runtime),
+        "sampler": dict(qwen_cap.provenance.sampler),
+        "max_tokens": qwen_cap.provenance.max_tokens,
+        "chat_template_kwargs": dict(qwen_cap.provenance.chat_template_kwargs),
+        "eos_ids": qwen_cap.provenance.eos_ids,
+    }
+    assert serialized.encode("utf-8") == json.dumps(legacy_13, sort_keys=True).encode("utf-8")
+
+
 # ---- real machine ------------------------------------------------------------------------------
 
 SNAPSHOT = os.environ.get("HF_CUDA_SNAPSHOT")
