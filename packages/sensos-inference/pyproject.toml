@@ -13,6 +13,7 @@ dependencies = ["numpy"]
 
 [project.optional-dependencies]
 mlx = ["mlx-lm"]
+cuda = ["torch", "transformers"]
 test = ["pytest"]
 
 [tool.setuptools.packages.find]

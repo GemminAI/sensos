@@ -57,7 +57,13 @@ _QWEN_ROW_RULE = {
     "block_out": "qwen35-mlx-block-out/1",
     "final_norm": "qwen35-mlx-final-norm/1",
 }
+_HF_CUDA_ADAPTER = "hf-cuda-capture"
 _LLAMA_HIDDEN_DIMENSION = 4096
+
+#: ``provenance.runtime`` keys per backend. The mlx keys are validated exactly as before; the cuda
+#: record has its own keys (the mlx keys are never filled into a cuda record).
+_RUNTIME_KEYS_MLX = ("backend", "mlx", "mlx_lm", "device")
+_RUNTIME_KEYS_CUDA = ("backend", "torch", "transformers", "cuda", "device")
 _FAILED_KINDS = ("load_failed", "generate_failed", "eos_missing")
 
 # Same text as the providers' own row-rule descriptions (``llama31_mlx_capture.ROW_RULE``,
@@ -69,6 +75,12 @@ _LLAMA_SOURCE_TEXT = (
 )
 _QWEN_SOURCE_TEXT = (
     "row i = last-position value at the capture position in the step that decided token_ids[i]; "
+    "row 0 is the state at the last prompt position; the step that decides EOS gives no row and no "
+    "token id; the last token id has no row"
+)
+
+_HF_CUDA_SOURCE_TEXT = (
+    "row i = last-position value at the capture hook in the step that decided token_ids[i]; "
     "row 0 is the state at the last prompt position; the step that decides EOS gives no row and no "
     "token id; the last token id has no row"
 )
@@ -408,8 +420,9 @@ def _check_row_rules(
         point = _parse_point(name)
         if point is not None and registry[row_rule[name]].kind != point.kind:
             out.append(_issue("OBS_ROW_RULE_KIND", f"{path}.{name}", "row_rule is registered for another kind"))
+    expected_adapter = _QWEN_ADAPTER if adapter == _HF_CUDA_ADAPTER else adapter
     for name in known:
-        if registry[row_rule[name]].adapter != adapter:
+        if registry[row_rule[name]].adapter != expected_adapter:
             out.append(_issue("OBS_ROW_RULE_ADAPTER", f"{path}.{name}", "row_rule belongs to another adapter"))
     for a, b in _collisions(names, row_rule):
         out.append(_issue("OBS_SPACE_COLLISION", f"{path}.{b}", f"same space materials as {a}"))
@@ -455,7 +468,8 @@ def _unknown_paths(provenance: CaptureProvenance, state_dtype: object) -> tuple[
         if getattr(provenance, name) is None
     ]
     runtime = provenance.runtime if isinstance(provenance.runtime, Mapping) else {}
-    paths.extend(f"provenance.runtime.{key}" for key in ("mlx", "mlx_lm", "device") if runtime.get(key) is None)
+    keys = _RUNTIME_KEYS_CUDA if runtime.get("backend") == "cuda" else _RUNTIME_KEYS_MLX
+    paths.extend(f"provenance.runtime.{key}" for key in keys[1:] if runtime.get(key) is None)
     if isinstance(state_dtype, str) and state_dtype == UNKNOWN:
         paths.append("state_dtype")
     return tuple(sorted(paths))
@@ -565,6 +579,21 @@ def _is_int_array(value: object) -> bool:
     return isinstance(value, np.ndarray) and value.ndim == 1 and value.dtype == np.int64
 
 
+def _check_runtime(runtime: object) -> list[ObservationIssue]:
+    """``provenance.runtime`` is validated per backend: ``cuda`` has its own keys, anything else is
+    held to the mlx rule exactly as before."""
+    path = "provenance.runtime"
+    if isinstance(runtime, Mapping) and runtime.get("backend") == "cuda":
+        if set(runtime) != set(_RUNTIME_KEYS_CUDA):
+            return [_issue("OBS_PROV", path, "keys must be backend, torch, transformers, cuda, device")]
+        return []
+    if not isinstance(runtime, Mapping) or set(runtime) != set(_RUNTIME_KEYS_MLX):
+        return [_issue("OBS_PROV", path, "keys must be backend, mlx, mlx_lm, device")]
+    if runtime["backend"] != "mlx":
+        return [_issue("OBS_PROV", f"{path}.backend", "must be 'mlx'")]
+    return []
+
+
 def _check_provenance(prov: object) -> list[ObservationIssue]:
     if not isinstance(prov, CaptureProvenance):
         return [_issue("OBS_PROV", "provenance", "expected CaptureProvenance")]
@@ -579,11 +608,7 @@ def _check_provenance(prov: object) -> list[ObservationIssue]:
         value = getattr(prov, name)
         if not (isinstance(value, str) and _SHA256.fullmatch(value)):
             out.append(_issue("OBS_PROV", f"provenance.{name}", "must be 64 lowercase hex characters"))
-    runtime = prov.runtime
-    if not isinstance(runtime, Mapping) or set(runtime) != {"backend", "mlx", "mlx_lm", "device"}:
-        out.append(_issue("OBS_PROV", "provenance.runtime", "keys must be backend, mlx, mlx_lm, device"))
-    elif runtime["backend"] != "mlx":
-        out.append(_issue("OBS_PROV", "provenance.runtime.backend", "must be 'mlx'"))
+    out.extend(_check_runtime(prov.runtime))
     if type(prov.max_tokens) is not int or prov.max_tokens < 0:
         out.append(_issue("OBS_PROV", "provenance.max_tokens", "must be an int >= 0"))
     return out
@@ -793,6 +818,33 @@ def qwen35_mlx_capabilities(*, n_layers: int, dimension: int, native_dtype: str 
     )
 
 
+def hf_cuda_capabilities(*, n_layers: int, dimension: int, native_dtype: str = UNKNOWN) -> CaptureCapabilities:
+    """The declaration of ``HfCudaCaptureProvider`` (PyTorch + Transformers, CUDA, bf16, greedy).
+
+    ``equivalence_check="none"``: no comparison against another path has been run, and nothing here
+    claims bit identity (not with the MLX path, not with vLLM).
+    """
+    if type(n_layers) is not int or n_layers < 1:
+        raise ObservationError((_issue("OBS_CAP_ARG", "n_layers", f"must be an int >= 1, got {n_layers!r}"),))
+    points = (
+        *(f"block_out:{i}" for i in range(n_layers)),
+        *(f"mlp_out:{i}" for i in range(n_layers)),
+        "final_norm",
+    )
+    return CaptureCapabilities(
+        adapter=_HF_CUDA_ADAPTER,
+        runtime="hf-cuda",
+        dimension=dimension,
+        points=points,
+        row_rule=_frozen({p: _QWEN_ROW_RULE[p.split(":", 1)[0]] for p in points}),
+        final_norm_applied=_frozen({p: p == "final_norm" for p in points}),
+        delivery="per-request",
+        native_dtype=native_dtype,
+        equivalence_check="none",
+        unknowns=_caps_unknowns(native_dtype, {}),
+    )
+
+
 # ---- conversion of provider results ------------------------------------------------------------
 
 _MISSING = object()
@@ -829,7 +881,7 @@ def _source_text_issue(result: Any, texts: set[str]) -> list[ObservationIssue]:
 
 
 def _build_provenance(
-    result: Any, prompt_ids: np.ndarray, token_ids: np.ndarray, *, qwen: bool
+    result: Any, prompt_ids: np.ndarray, token_ids: np.ndarray, *, qwen: bool, cuda: bool = False
 ) -> CaptureProvenance:
     sampler = getattr(result, "sampler", None)
     if not isinstance(sampler, Mapping):
@@ -839,7 +891,7 @@ def _build_provenance(
     raw_eos = getattr(result, "eos_ids", None)
     eos_ids = None if raw_eos is None else tuple(int(i) for i in raw_eos)
     kwargs: Mapping[str, Any] = _empty_mapping()
-    if qwen:
+    if qwen or cuda:
         kwargs = MappingProxyType(copy.deepcopy(dict(getattr(result, "chat_template_kwargs", None) or {})))
         source_hash = getattr(result, "prompt_ids_sha256", None)
         prompt_hash = source_hash if source_hash is not None else prompt_hash  # the checker compares it
@@ -854,6 +906,14 @@ def _build_provenance(
         gen_token_ids_sha256=_ids_sha256(token_ids),
         runtime=MappingProxyType(
             {
+                "backend": "cuda",
+                "torch": getattr(result, "torch_version", None),
+                "transformers": getattr(result, "transformers_version", None),
+                "cuda": getattr(result, "cuda_version", None),
+                "device": getattr(result, "device", None),
+            }
+            if cuda
+            else {
                 "backend": "mlx",
                 "mlx": getattr(result, "mlx_version", None),
                 "mlx_lm": getattr(result, "mlx_lm_version", None),
@@ -1002,6 +1062,56 @@ def from_qwen35(result: Any, *, model_build_id: str, compute_environment: str) -
     )
 
 
+def from_hf_cuda(result: Any, *, model_build_id: str, compute_environment: str) -> ObservationCapture:
+    """Convert a ``hf_cuda_capture.HfCudaCaptureResult`` (read by attribute; the provider is not changed).
+
+    Same row rule and point naming as ``from_qwen35``; ``provenance.runtime`` is the cuda record
+    (backend, torch, transformers, cuda, device). The returned capture has passed ``validate_capture``.
+    """
+    _require(result, (*_COMMON_FIELDS, "positions"))
+    _require_success(result)
+    ensure_valid(_source_text_issue(result, {_HF_CUDA_SOURCE_TEXT}))
+    pairs = _qwen_positions(result)
+    prompt_ids = _ids_array(result.prompt_ids, "prompt_ids")
+    token_ids = _ids_array(result.token_ids, "token_ids")
+    _refuse_eos_among_tokens(result, token_ids)
+    states = {p.name: _states_array(result.states[p.legacy_name], f"states.{p.legacy_name}") for p, _ in pairs}
+    names = tuple(p.name for p, _ in pairs)
+    hidden = getattr(result, "hidden_size", None)
+    if type(hidden) is int:
+        dimension = hidden
+    elif names:
+        dimension = int(states[names[0]].shape[1])
+        if dimension == 0:
+            raise ObservationError((_issue("OBS_STATE_DIM", f"states.{names[0]}", "the dimension cannot be determined"),))
+    else:
+        dimension = 0
+    row_pos, row_decides = row_positions(len(prompt_ids), len(token_ids))
+    state_dtype = getattr(result, "state_dtype", None)
+    state_dtype = UNKNOWN if state_dtype is None else state_dtype
+    provenance = _build_provenance(result, prompt_ids, token_ids, qwen=False, cuda=True)
+    return _finish(
+        ObservationCapture(
+            adapter=_HF_CUDA_ADAPTER,
+            model_build_id=model_build_id,
+            compute_environment=compute_environment,
+            dimension=dimension,
+            prompt_ids=prompt_ids,
+            token_ids=token_ids,
+            finish_reason=result.finish_reason,
+            points=names,
+            states=_frozen(states),
+            row_rule=_frozen({p.name: rule for p, rule in pairs}),
+            row_pos=_frozen({n: row_pos for n in names}),
+            row_decides=_frozen({n: row_decides for n in names}),
+            final_norm_applied=_frozen({p.name: p.kind == "final_norm" for p, _ in pairs}),
+            state_dtype=state_dtype,
+            provenance=provenance,
+            unknowns=_unknown_paths(provenance, state_dtype),
+        )
+    )
+
+
 # ---- space materials ---------------------------------------------------------------------------
 
 
@@ -1053,8 +1163,10 @@ __all__ = [
     "ObservationPoint",
     "RowRuleSpec",
     "ensure_valid",
+    "from_hf_cuda",
     "from_llama31",
     "from_qwen35",
+    "hf_cuda_capabilities",
     "llama31_mlx_capabilities",
     "point_from_legacy_name",
     "point_from_name",

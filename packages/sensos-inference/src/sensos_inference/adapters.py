@@ -25,8 +25,10 @@ from sensos_inference.observation import (
     ObservationError,
     ObservationIssue,
     ensure_valid,
+    from_hf_cuda,
     from_llama31,
     from_qwen35,
+    hf_cuda_capabilities,
     llama31_mlx_capabilities,
     point_from_name,
     qwen35_mlx_capabilities,
@@ -37,7 +39,11 @@ from sensos_inference.observation import (
 _PACKAGE = "sensos-inference"
 _LLAMA_ADAPTER = "llama31-mlx-capture"
 _QWEN_ADAPTER = "qwen35-mlx-capture"
+_HF_CUDA_ADAPTER = "hf-cuda-capture"
 
+#: Greedy decoding: no temperature / top-k / top-p. ``seed`` is recorded; ``enable_thinking`` is a
+#: chat-template argument.
+_HF_CUDA_SAMPLING_KEYS = frozenset({"seed", "enable_thinking"})
 _LLAMA_SAMPLING_KEYS = frozenset({"temperature", "top_k", "top_p", "seed"})
 _QWEN_SAMPLING_KEYS = frozenset(
     {"temperature", "top_k", "top_p", "seed", "presence_penalty", "enable_thinking"}
@@ -400,11 +406,126 @@ class Qwen35MLXAdapter:
         }
 
 
-def _positions_from_request(points: Sequence[str]) -> list[Any]:
+def _quantization_from_hf_snapshot(snapshot: Path | None) -> str | OriginUnknown:
+    """HF ``config.json`` marks quantization with ``quantization_config``; absent = ``not_applicable``."""
+    if snapshot is None or not snapshot.is_dir():
+        return OriginUnknown(source="origin.quantization", reason="unavailable")
+    try:
+        config = json.loads((snapshot / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return OriginUnknown(source="origin.quantization", reason="unavailable")
+    quant = config.get("quantization_config")
+    if quant is None:
+        return "not_applicable"
+    method = quant.get("quant_method") if isinstance(quant, Mapping) else None
+    if isinstance(method, str) and method:
+        return method
+    return OriginUnknown(source="origin.quantization", reason="unavailable")
+
+
+class HfCudaAdapter:
+    """Wraps a ``HfCudaCaptureProvider`` (or a duck-typed stand-in with ``capture_chat``)."""
+
+    def __init__(self, provider: Any, *, n_layers: int, dimension: int) -> None:
+        if type(n_layers) is not int or n_layers < 1:
+            raise ObservationError(
+                (_issue("OBS_CAP_ARG", "n_layers", f"must be an int >= 1, got {n_layers!r}"),)
+            )
+        if type(dimension) is not int or dimension < 1:
+            raise ObservationError(
+                (_issue("OBS_CAP_ARG", "dimension", f"must be an int >= 1, got {dimension!r}"),)
+            )
+        self._provider = provider
+        self._n_layers = n_layers
+        self._dimension = dimension
+        self._observed_state_dtype: str | None = None
+        self._last_capture: ObservationCapture | None = None
+
+    def capabilities(self) -> CaptureCapabilities:
+        native = self._observed_state_dtype if self._observed_state_dtype is not None else UNKNOWN
+        return hf_cuda_capabilities(n_layers=self._n_layers, dimension=self._dimension, native_dtype=native)
+
+    def _validation_capabilities(self) -> CaptureCapabilities:
+        return hf_cuda_capabilities(n_layers=self._n_layers, dimension=self._dimension, native_dtype=UNKNOWN)
+
+    @property
+    def observed_state_dtype(self) -> str | None:
+        return self._observed_state_dtype
+
+    @property
+    def capabilities_phase(self) -> str:
+        return "post_capture" if self._observed_state_dtype is not None else "pre_capture"
+
+    def capture(
+        self,
+        messages: list[dict[str, str]],
+        request: CaptureRequest,
+        *,
+        model_build_id: str,
+        compute_environment: str,
+    ) -> ObservationCapture:
+        caps = self._validation_capabilities()
+        ensure_valid(validate_request(request, caps))
+        sampling = _sampling_kwargs(request.sampling, _HF_CUDA_SAMPLING_KEYS)
+        positions = _positions_from_request(request.points, "hf_cuda")
+        result = self._provider.capture_chat(
+            messages, positions=positions, max_tokens=request.max_tokens, **sampling
+        )
+        capture = from_hf_cuda(
+            result, model_build_id=model_build_id, compute_environment=compute_environment
+        )
+        ensure_valid(validate_capture(capture, caps))
+        if isinstance(capture.state_dtype, str) and capture.state_dtype != UNKNOWN:
+            self._observed_state_dtype = capture.state_dtype
+        self._last_capture = capture
+        return capture
+
+    def origin_facts(self) -> dict[str, Any]:
+        model_ref = getattr(self._provider, "model_id", None)
+        revision = getattr(self._provider, "revision", None)
+        weights = torch_v = transformers_v = cuda_v = device = None
+        stored = self._last_capture
+        if stored is not None:
+            model_ref = stored.provenance.model_ref
+            revision = stored.provenance.revision
+            weights = stored.provenance.weights_sha256
+            runtime = stored.provenance.runtime
+            torch_v = runtime.get("torch")
+            transformers_v = runtime.get("transformers")
+            cuda_v = runtime.get("cuda")
+            device = runtime.get("device")
+        return {
+            "origin": {
+                "capture": _capture_origin(_HF_CUDA_ADAPTER),
+                "runtime": {
+                    "backend": "cuda",
+                    "torch": _origin_leaf(_str_or_unknown(torch_v, "origin.runtime.torch")),
+                    "transformers": _origin_leaf(_str_or_unknown(transformers_v, "origin.runtime.transformers")),
+                    "cuda": _origin_leaf(_str_or_unknown(cuda_v, "origin.runtime.cuda")),
+                    "device": _origin_leaf(_str_or_unknown(device, "origin.runtime.device")),
+                    "python": platform.python_version(),
+                },
+                # The GPU is the hardware; the host sysctl label of the MLX adapters does not apply.
+                "hardware": _origin_leaf(_str_or_unknown(device, "origin.hardware")),
+                "quantization": _origin_leaf(_quantization_from_hf_snapshot(_snapshot_dir(self._provider))),
+                "model": _origin_leaf(_str_or_unknown(model_ref, "origin.model")),
+                "revision": _origin_leaf(_str_or_unknown(revision, "origin.revision")),
+                "weights_sha256": _origin_leaf(_str_or_unknown(weights, "origin.weights_sha256")),
+            },
+            "capabilities_phase": self.capabilities_phase,
+            "observed_state_dtype": self._observed_state_dtype,
+            "version_policy": "package_version_only",
+        }
+
+
+def _positions_from_request(points: Sequence[str], family: str = "qwen35") -> list[Any]:
     """Map canonical point names to provider ``CapturePosition`` values, preserving request order."""
     # Lazy import: CapturePosition lives next to the provider; that module does not import MLX at
     # import time. Keeping the import local avoids a hard coupling for Llama-only use.
-    from sensos_inference.providers.qwen35_mlx_capture import CapturePosition
+    if family == "hf_cuda":
+        from sensos_inference.providers.hf_cuda_capture import CapturePosition
+    else:
+        from sensos_inference.providers.qwen35_mlx_capture import CapturePosition
 
     out: list[Any] = []
     for name in points:
@@ -414,6 +535,7 @@ def _positions_from_request(points: Sequence[str]) -> list[Any]:
 
 
 __all__ = [
+    "HfCudaAdapter",
     "Llama31MLXAdapter",
     "ObservationAdapter",
     "OriginUnknown",

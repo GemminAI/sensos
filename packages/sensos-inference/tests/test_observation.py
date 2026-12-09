@@ -1067,7 +1067,8 @@ _DESIGN_NAMES = {
     # functions
     "point_from_name", "point_from_legacy_name", "row_positions",
     "validate_capabilities", "validate_request", "validate_capture", "ensure_valid",
-    "llama31_mlx_capabilities", "qwen35_mlx_capabilities", "from_llama31", "from_qwen35",
+    "llama31_mlx_capabilities", "qwen35_mlx_capabilities", "hf_cuda_capabilities",
+    "from_llama31", "from_qwen35", "from_hf_cuda",
     "space_materials", "space_collisions",
 }  # fmt: skip
 
@@ -1101,7 +1102,7 @@ def test_t_bd_02_no_runtime_is_imported() -> None:
 def test_t_bd_03_no_write_entry_point() -> None:
     forbidden = {"model", "engine", "cache", "hook"}
     functions = [getattr(observation, n) for n in observation.__all__ if inspect.isfunction(getattr(observation, n))]
-    assert len(functions) == 13
+    assert len(functions) == 15
     for function in functions:
         names = set(inspect.signature(function).parameters)
         assert not names & forbidden, function.__name__
