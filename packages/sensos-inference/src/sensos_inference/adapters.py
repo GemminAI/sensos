@@ -41,8 +41,8 @@ _LLAMA_ADAPTER = "llama31-mlx-capture"
 _QWEN_ADAPTER = "qwen35-mlx-capture"
 _HF_CUDA_ADAPTER = "hf-cuda-capture"
 
-#: Greedy decoding: no temperature / top-k / top-p. ``seed`` is recorded; ``enable_thinking`` is a
-#: chat-template argument.
+#: Greedy decoding: no temperature / top-p. ``seed`` is recorded; ``enable_thinking`` is a
+#: chat-template argument. ``top_k == 1`` (the argmax) is accepted by ``_hf_cuda_sampling``.
 _HF_CUDA_SAMPLING_KEYS = frozenset({"seed", "enable_thinking"})
 _LLAMA_SAMPLING_KEYS = frozenset({"temperature", "top_k", "top_p", "seed"})
 _QWEN_SAMPLING_KEYS = frozenset(
@@ -80,6 +80,32 @@ def _sampling_kwargs(sampling: Mapping[str, Any], allowed: frozenset[str]) -> di
             )
         )
     return {str(key): sampling[key] for key in sampling}
+
+
+def _hf_cuda_sampling(sampling: Mapping[str, Any]) -> dict[str, Any]:
+    """Sampling kwargs for ``HfCudaCaptureProvider`` (greedy only).
+
+    ``top_k == 1`` keeps only the argmax token, which is exactly what the provider's greedy loop
+    does, so the request is honoured and the key is not forwarded (the provider has no ``top_k``
+    parameter). Any other ``top_k`` would ask for sampling the provider cannot do; it is rejected,
+    never ignored.
+    """
+    if not isinstance(sampling, Mapping):
+        raise ObservationError((_issue("OBS_REQ_SAMPLING", "sampling", "must be a mapping"),))
+    rest = {key: value for key, value in sampling.items() if key != "top_k"}
+    if "top_k" in sampling:
+        top_k = sampling["top_k"]
+        if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k != 1:
+            raise ObservationError(
+                (
+                    _issue(
+                        "OBS_REQ_SAMPLING",
+                        "sampling.top_k",
+                        f"hf-cuda-capture is greedy only: top_k must be 1, got {top_k!r}",
+                    ),
+                )
+            )
+    return _sampling_kwargs(rest, _HF_CUDA_SAMPLING_KEYS)
 
 
 def _package_version() -> str | OriginUnknown:
@@ -485,7 +511,7 @@ class HfCudaAdapter:
     ) -> ObservationCapture:
         caps = self._validation_capabilities()
         ensure_valid(validate_request(request, caps))
-        sampling = _sampling_kwargs(request.sampling, _HF_CUDA_SAMPLING_KEYS)
+        sampling = _hf_cuda_sampling(request.sampling)
         positions = _positions_from_request(request.points, "hf_cuda")
         result = self._provider.capture_chat(
             messages, positions=positions, max_tokens=request.max_tokens, **sampling
@@ -504,7 +530,7 @@ class HfCudaAdapter:
     ) -> ObservationCapture:
         caps = self._validation_capabilities()
         ensure_valid(validate_request(request, caps))
-        sampling = _sampling_kwargs(request.sampling, _HF_CUDA_SAMPLING_KEYS)
+        sampling = _hf_cuda_sampling(request.sampling)
         positions = _positions_from_request(request.points, "hf_cuda")
         result = self._provider.capture_plain(
             prompt, positions=positions, max_tokens=request.max_tokens, **sampling

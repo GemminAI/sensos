@@ -235,6 +235,36 @@ def test_adapter_rejects_non_greedy_sampling_keys() -> None:
         adapter.capture([], request, model_build_id="b", compute_environment="e")
 
 
+def test_adapter_accepts_top_k_1_as_greedy_and_does_not_forward_it() -> None:
+    adapter = _adapter([1, 2, EOS])
+    _with_runtime(adapter._provider)
+    seen: dict[str, Any] = {}
+    original = adapter._provider.capture_chat
+
+    def spy(messages: Any, **kwargs: Any) -> Any:
+        seen.update(kwargs)
+        return original(messages, **kwargs)
+
+    adapter._provider.capture_chat = spy  # type: ignore[method-assign]
+    msgs = [{"role": "user", "content": "x"}]
+    request = obs.CaptureRequest(points=("final_norm",), max_tokens=8, sampling={"top_k": 1, "seed": 0})
+    cap = adapter.capture(msgs, request, model_build_id="b", compute_environment="e")
+    assert "top_k" not in seen and seen["seed"] == 0
+    assert cap.token_ids.tolist() == [1, 2]
+    # the result is identical to the request without top_k: top_k=1 is the greedy loop itself
+    plain = obs.CaptureRequest(points=("final_norm",), max_tokens=8, sampling={"seed": 0})
+    assert adapter.capture(msgs, plain, model_build_id="b", compute_environment="e").token_ids.tolist() == [1, 2]
+
+
+@pytest.mark.parametrize("top_k", [0, 2, 50, True, 1.0, "1", None])
+def test_adapter_rejects_any_top_k_other_than_integer_1(top_k: Any) -> None:
+    adapter = _adapter([1])
+    request = obs.CaptureRequest(points=("final_norm",), max_tokens=1, sampling={"top_k": top_k})
+    with pytest.raises(obs.ObservationError) as info:
+        adapter.capture([], request, model_build_id="b", compute_environment="e")
+    assert "top_k" in str(info.value)
+
+
 def test_module_imports_without_torch_or_mlx() -> None:
     import sys
 
