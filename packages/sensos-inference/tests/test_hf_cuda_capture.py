@@ -93,9 +93,13 @@ EOS = 9
 class FakeTokenizer:
     chat_template = "tmpl"
     all_special_ids: list[int] = []
+    revision = "tok-rev-1"
 
     def apply_chat_template(self, messages: Any, **kw: Any) -> list[int]:
         return [5, 6, 7]
+
+    def encode(self, text: str) -> list[int]:
+        return [10 + (ord(c) % 7) for c in text] or [10]
 
     def decode(self, ids: Any) -> str:
         return " ".join(map(str, ids))
@@ -118,7 +122,18 @@ class FakeEngine:
         return logits, states
 
 
-def _provider(script: list[int], eos: Any = EOS, tokenizer: Any = None) -> hf.HfCudaCaptureProvider:
+def _provider(
+    script: list[int],
+    eos: Any = EOS,
+    tokenizer: Any = None,
+    *,
+    model_kind: str | None = "instruct",
+    prompt_format: str | None = None,
+    profile: hf.ModelProfile | None = None,
+    snapshot_dir: Path | None = None,
+    hash_cache_dir: Path | None = None,
+    revision: str | None = "rev-main",
+) -> hf.HfCudaCaptureProvider:
     model = SimpleNamespace(
         config=SimpleNamespace(hidden_size=D),
         generation_config=SimpleNamespace(eos_token_id=eos),
@@ -127,8 +142,14 @@ def _provider(script: list[int], eos: Any = EOS, tokenizer: Any = None) -> hf.Hf
     prov = hf.HfCudaCaptureProvider(
         "fake",
         hook_config=hf.HookConfig(layers="layers", final_norm="norm"),
+        revision=revision,
         loader=lambda target: (model, tokenizer or FakeTokenizer()),
         engine_factory=lambda m, positions: FakeEngine(script, [p.name for p in positions]),
+        snapshot_dir=snapshot_dir,
+        hash_cache_dir=hash_cache_dir,
+        profile=profile,
+        model_kind=model_kind,
+        prompt_format=prompt_format,
     )
     model.layers = [object()] * N_LAYERS
     return prov
@@ -219,6 +240,150 @@ def test_module_imports_without_torch_or_mlx() -> None:
 
     assert "torch" not in sys.modules or True  # import of the provider must not require it
     assert dataclasses.is_dataclass(hf.HfCudaCaptureResult)
+
+
+# ---- profile & input mode ----------------------------------------------------------------------
+
+
+def test_base_profile_uses_plain_prompt_without_chat_template() -> None:
+    class BaseTokenizer(FakeTokenizer):
+        chat_template = None  # type: ignore[assignment]
+
+        def apply_chat_template(self, messages: Any, **kw: Any) -> list[int]:
+            raise AssertionError("base model must not call apply_chat_template")
+
+    prov = _provider([1, EOS], tokenizer=BaseTokenizer(), model_kind="base")
+    res = prov.capture_plain("hello", positions=_positions(), max_tokens=4)
+    assert res.ok and res.prompt_format == "plain"
+    assert res.chat_template_sha256 is None and res.add_generation_prompt is None
+    assert res.tokenizer_revision == "tok-rev-1"
+    assert res.input_token_ids_sha256 == res.prompt_ids_sha256 and res.input_token_ids_sha256 is not None
+
+
+def test_instruct_and_custom_profiles_record_provenance(tmp_path: Path) -> None:
+    snap = tmp_path / "snap"
+    snap.mkdir()
+    (snap / "model.safetensors").write_bytes(b"weights-v1")
+    cache = tmp_path / "cache"
+
+    prov = _provider([1, 2, EOS], model_kind="chat", snapshot_dir=snap, hash_cache_dir=cache, revision="rev-1")
+    adapter = HfCudaAdapter(prov, n_layers=N_LAYERS, dimension=D)
+    adapter._provider.cuda_probe = None  # type: ignore[attr-defined]
+    req = obs.CaptureRequest(points=("final_norm",), max_tokens=4)
+    cap = adapter.capture([{"role": "user", "content": "hi"}], req, model_build_id="b", compute_environment="e")
+    facts = adapter.origin_facts()["origin"]
+    assert facts["prompt_format"] == "chat_template"
+    assert facts["tokenizer_revision"] == "tok-rev-1"
+    assert facts["input_token_ids_sha256"] == cap.provenance.prompt_ids_sha256
+    assert facts["chat_template_sha256"] == cap.provenance.chat_template_sha256
+    assert facts["add_generation_prompt"] is True
+    assert facts["weights_manifest"]["checkpoint_manifest_sha256"] == cap.provenance.weights_sha256
+
+    custom = hf.profile_for_kind("other-completion", prompt_format="plain")
+    base_adapter = HfCudaAdapter(_provider([1, EOS], profile=custom), n_layers=N_LAYERS, dimension=D)
+    base_adapter.capture_plain("hi", req, model_build_id="b", compute_environment="e")
+    plain_facts = base_adapter.origin_facts()["origin"]
+    assert plain_facts["prompt_format"] == "plain"
+    assert "chat_template_sha256" not in plain_facts
+    assert plain_facts["add_generation_prompt"] is None
+
+
+def test_profile_mismatch_or_missing_fails_without_fallback() -> None:
+    no_profile = _provider([1, EOS], model_kind=None)
+    assert no_profile.capture_chat([], positions=_positions(), max_tokens=2).failure_kind == "generate_failed"
+    assert no_profile.capture_plain("hi", positions=_positions(), max_tokens=2).failure_kind == "generate_failed"
+
+    base_prov = _provider([1, EOS], model_kind="base")
+    res_chat = base_prov.capture_chat([{"role": "user", "content": "x"}], positions=_positions(), max_tokens=2)
+    assert res_chat.failure_kind == "generate_failed" and "conflicts" in (res_chat.error or "")
+
+    inst_prov = _provider([1, EOS], model_kind="instruct")
+    res_plain = inst_prov.capture_plain("hi", positions=_positions(), max_tokens=2)
+    assert res_plain.failure_kind == "generate_failed" and "conflicts" in (res_plain.error or "")
+
+    with pytest.raises(ValueError):
+        hf.profile_for_kind("base", prompt_format="chat_template")
+    with pytest.raises(ValueError):
+        hf.profile_for_kind("custom-without-format")
+
+
+# ---- weights manifest --------------------------------------------------------------------------
+
+
+def test_weights_manifest_deterministic_bin_only_and_byte_sensitive(tmp_path: Path) -> None:
+    snap_a = tmp_path / "snap_a"
+    snap_b = tmp_path / "snap_b"
+    snap_a.mkdir()
+    snap_b.mkdir()
+    (snap_a / "sub").mkdir()
+    (snap_a / "sub" / "pytorch_model-00002.bin").write_bytes(b"part2")
+    (snap_a / "pytorch_model-00001.bin").write_bytes(b"part1")
+
+    (snap_b / "pytorch_model-00001.bin").write_bytes(b"part1")
+    (snap_b / "sub").mkdir()
+    (snap_b / "sub" / "pytorch_model-00002.bin").write_bytes(b"part2")
+
+    cache = tmp_path / "cache"
+    m_a = hf.weights_manifest(snap_a, revision="rev-123", cache_dir=cache)
+    m_b = hf.weights_manifest(snap_b, revision="rev-123", cache_dir=cache)
+    assert m_a is not None and m_b is not None
+    assert set(m_a) == {"hash_algorithm", "revision", "files", "checkpoint_manifest_sha256"}
+    assert m_a["hash_algorithm"] == "sha256" and m_a["revision"] == "rev-123"
+    assert [f["path"] for f in m_a["files"]] == ["pytorch_model-00001.bin", "sub/pytorch_model-00002.bin"]
+    assert m_a["checkpoint_manifest_sha256"] == m_b["checkpoint_manifest_sha256"]
+
+    m_other_rev = hf.weights_manifest(snap_a, revision="rev-999", cache_dir=cache)
+    assert m_other_rev is not None and m_other_rev["checkpoint_manifest_sha256"] != m_a["checkpoint_manifest_sha256"]
+
+    (snap_a / "pytorch_model-00001.bin").write_bytes(b"partX")
+    m_changed = hf.weights_manifest(snap_a, revision="rev-123", cache_dir=cache)
+    assert m_changed is not None and m_changed["checkpoint_manifest_sha256"] != m_a["checkpoint_manifest_sha256"]
+
+
+# ---- semantic compatibility with qwen35 row_rule -----------------------------------------------
+
+
+def test_semantic_compatibility_with_qwen35_row_rule() -> None:
+    from types import SimpleNamespace as NS
+
+    from sensos_inference.providers import qwen35_mlx_capture as qwen
+
+    cuda_res = _provider([11, 12, EOS], model_kind="instruct").capture_chat(
+        [{"role": "user", "content": "x"}], positions=_positions(), max_tokens=8
+    )
+    cuda_cap = obs.from_hf_cuda(cuda_res, model_build_id="b", compute_environment="e")
+
+    qwen_positions = [
+        {"name": p["name"], "kind": p["kind"], "layer": p["layer"], "row_rule": qwen.ROW_RULES[p["kind"]]}
+        for p in cuda_res.positions
+    ]
+    qwen_res = NS(
+        ok=True,
+        prompt_ids=cuda_res.prompt_ids,
+        token_ids=cuda_res.token_ids,
+        states=cuda_res.states,
+        finish_reason="eos",
+        model_ref="fake",
+        revision=cuda_res.revision,
+        row_rule=qwen.ROW_RULE_TEXT,
+        positions=qwen_positions,
+        hidden_size=D,
+        state_dtype="bfloat16",
+        sampler=cuda_res.sampler,
+        max_tokens=8,
+        eos_ids=[EOS],
+    )
+    qwen_cap = obs.from_qwen35(qwen_res, model_build_id="b", compute_environment="e")
+
+    assert cuda_cap.row_rule == qwen_cap.row_rule
+    assert cuda_cap.final_norm_applied == qwen_cap.final_norm_applied
+    assert cuda_cap.prompt_ids.tolist() == qwen_cap.prompt_ids.tolist()
+    assert cuda_cap.token_ids.tolist() == qwen_cap.token_ids.tolist()
+    assert EOS not in cuda_cap.token_ids.tolist()
+    for pt in cuda_cap.points:
+        assert cuda_cap.row_pos[pt].tolist() == qwen_cap.row_pos[pt].tolist()
+        assert cuda_cap.row_decides[pt].tolist() == qwen_cap.row_decides[pt].tolist()
+        assert cuda_cap.states[pt].shape == qwen_cap.states[pt].shape == (len(cuda_cap.token_ids), D)
 
 
 # ---- real machine ------------------------------------------------------------------------------

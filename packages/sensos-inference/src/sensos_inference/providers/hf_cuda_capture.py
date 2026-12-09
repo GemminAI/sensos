@@ -24,6 +24,9 @@ This is CUDA bf16 arithmetic. It is not bit-identical to the MLX path or to vLLM
 
 from __future__ import annotations
 
+import hashlib
+import json
+import re
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -41,7 +44,6 @@ from sensos_inference.providers.llama31_mlx_capture import (
     special_tokens_in,
     tokenizer_sha256,
     tokenizer_special_ids,
-    weights_sha256,
 )
 
 KINDS = ("mlp_out", "block_out", "final_norm")
@@ -57,6 +59,127 @@ ROW_RULE_TEXT = (
     "token id; the last token id has no row"
 )
 DEFAULT_SEED = 0
+
+PROMPT_FORMAT_PLAIN = "plain"
+PROMPT_FORMAT_CHAT = "chat_template"
+PROMPT_FORMATS = (PROMPT_FORMAT_PLAIN, PROMPT_FORMAT_CHAT)
+MODEL_KIND_PROMPT_FORMAT: dict[str, str] = {
+    "base": PROMPT_FORMAT_PLAIN,
+    "instruct": PROMPT_FORMAT_CHAT,
+    "chat": PROMPT_FORMAT_CHAT,
+}
+_WEIGHT_SUFFIXES = (".safetensors", ".bin")
+
+
+@dataclass(frozen=True)
+class ModelProfile:
+    """Explicit input-mode profile for a model. No automatic fallback between modes."""
+
+    kind: str
+    prompt_format: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.kind, str) or not self.kind:
+            raise ValueError(f"model kind must be a non-empty string, got {self.kind!r}")
+        if self.prompt_format not in PROMPT_FORMATS:
+            raise ValueError(f"prompt_format must be one of {PROMPT_FORMATS}, got {self.prompt_format!r}")
+        expected = MODEL_KIND_PROMPT_FORMAT.get(self.kind)
+        if expected is not None and self.prompt_format != expected:
+            raise ValueError(
+                f"model kind {self.kind!r} requires prompt_format={expected!r}, got {self.prompt_format!r}"
+            )
+
+
+def profile_for_kind(kind: str, *, prompt_format: str | None = None) -> ModelProfile:
+    """Build a ``ModelProfile`` for ``base``, ``instruct``, ``chat``, or a custom kind."""
+    expected = MODEL_KIND_PROMPT_FORMAT.get(kind)
+    if expected is not None:
+        if prompt_format is not None and prompt_format != expected:
+            raise ValueError(f"model kind {kind!r} requires prompt_format={expected!r}, got {prompt_format!r}")
+        return ModelProfile(kind=kind, prompt_format=expected)
+    if prompt_format is None:
+        raise ValueError(f"custom model kind {kind!r} must explicitly specify prompt_format ({PROMPT_FORMATS})")
+    return ModelProfile(kind=kind, prompt_format=prompt_format)
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 24), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def weights_manifest(
+    snapshot: Path, revision: str | None = None, cache_dir: Path | None = None
+) -> dict[str, Any] | None:
+    """Build a per-file SHA-256 manifest for ``*.safetensors`` and ``*.bin`` in ``snapshot``.
+
+    Files are ordered by relative POSIX path ascending. The cache is keyed by both ``revision`` and
+    the full file layout (relative path, size, mtime_ns), never by file name alone.
+    """
+    candidates = [
+        p for p in snapshot.rglob("*") if p.is_file() and p.suffix in _WEIGHT_SUFFIXES
+    ]
+    if not candidates:
+        return None
+    ordered = sorted(candidates, key=lambda p: p.relative_to(snapshot).as_posix())
+    rev = revision if revision is not None else (snapshot_revision(snapshot) or "unknown")
+    stamp = {
+        "revision": rev,
+        "files": [
+            [p.relative_to(snapshot).as_posix(), p.stat().st_size, p.stat().st_mtime_ns]
+            for p in ordered
+        ],
+    }
+    directory = cache_dir or Path.home() / ".sensos" / "model_hashes"
+    key_material = json.dumps([str(snapshot.resolve()), rev], separators=(",", ":")).encode("utf-8")
+    key_digest = hashlib.sha256(key_material).hexdigest()[:16]
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", snapshot.name) or "snapshot"
+    cache_file = directory / f"{safe_name}-{key_digest}.manifest.json"
+    try:
+        cached = json.loads(cache_file.read_text(encoding="utf-8"))
+        cached_manifest = cached.get("manifest")
+        if (
+            cached.get("stamp") == stamp
+            and isinstance(cached_manifest, dict)
+            and isinstance(cached_manifest.get("checkpoint_manifest_sha256"), str)
+        ):
+            return cached_manifest
+    except (OSError, ValueError):
+        pass
+    files = [
+        {
+            "path": p.relative_to(snapshot).as_posix(),
+            "size": p.stat().st_size,
+            "sha256": _sha256_file(p),
+        }
+        for p in ordered
+    ]
+    payload: dict[str, Any] = {
+        "hash_algorithm": "sha256",
+        "revision": rev,
+        "files": files,
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    manifest: dict[str, Any] = {
+        **payload,
+        "checkpoint_manifest_sha256": hashlib.sha256(canonical).hexdigest(),
+    }
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        cache_file.write_text(json.dumps({"stamp": stamp, "manifest": manifest}), encoding="utf-8")
+    except OSError:
+        pass
+    return manifest
+
+
+def weights_sha256(
+    snapshot: Path, cache_dir: Path | None = None, revision: str | None = None
+) -> str | None:
+    """Return ``checkpoint_manifest_sha256`` from ``weights_manifest`` (or ``None`` if no weights)."""
+    manifest = weights_manifest(snapshot, revision=revision, cache_dir=cache_dir)
+    return str(manifest["checkpoint_manifest_sha256"]) if manifest is not None else None
 
 
 @dataclass(frozen=True)
@@ -255,10 +378,15 @@ class HfCudaCaptureResult:
     outcome: dict[str, Any] = field(default_factory=dict)
     chat_template_sha256: str | None = None
     chat_template_kwargs: dict[str, Any] = field(default_factory=dict)
+    prompt_format: str | None = None
+    tokenizer_revision: str | None = None
+    input_token_ids_sha256: str | None = None
+    add_generation_prompt: bool | None = None
     tokenizer_sha256: str | None = None
     special_tokens_in: list[list[int]] | None = None
     prompt_ids_sha256: str | None = None
     weights_sha256: str | None = None
+    weights_manifest: dict[str, Any] | None = None
     eos_ids: list[int] = field(default_factory=list)
     torch_version: str | None = None
     transformers_version: str | None = None
@@ -316,12 +444,24 @@ class HfCudaCaptureProvider:
         engine_factory: Callable[[Any, Sequence[CapturePosition]], Engine] | None = None,
         snapshot_dir: Path | None = None,
         hash_cache_dir: Path | None = None,
+        profile: ModelProfile | None = None,
+        model_kind: str | None = None,
+        prompt_format: str | None = None,
     ) -> None:
         if hook_config is None and model_family not in HOOK_CONFIGS:
             raise ValueError(f"no hook configuration for {model_family!r}; known: {sorted(HOOK_CONFIGS)}")
+        if profile is not None:
+            resolved_profile: ModelProfile | None = profile
+        elif model_kind is not None:
+            resolved_profile = profile_for_kind(model_kind, prompt_format=prompt_format)
+        elif prompt_format is not None:
+            raise ValueError("prompt_format requires model_kind or profile")
+        else:
+            resolved_profile = None
         self.model_id = model_id
         self.revision = revision
         self.hooks = hook_config or HOOK_CONFIGS[model_family]
+        self.profile = resolved_profile
         self._loader = loader
         self._engine_factory = engine_factory
         self._snapshot_dir = snapshot_dir
@@ -393,31 +533,75 @@ class HfCudaCaptureProvider:
         return {int(raw)}
 
     def chat_template_sha256(self) -> str | None:
-        import hashlib
-
         template = getattr(self._tokenizer, "chat_template", None)
         if not isinstance(template, str):
             return None
         return hashlib.sha256(template.encode("utf-8")).hexdigest()
 
-    # ---- capture ---------------------------------------------------------------------------
-    def capture_chat(
+    def _tokenizer_revision(self, fallback: str | None) -> str | None:
+        direct = getattr(self._tokenizer, "revision", None)
+        if isinstance(direct, str) and direct:
+            return direct
+        init_kwargs = getattr(self._tokenizer, "init_kwargs", None)
+        if isinstance(init_kwargs, dict):
+            rev = init_kwargs.get("revision")
+            if isinstance(rev, str) and rev:
+                return rev
+        return fallback
+
+    def _encode_plain(self, prompt: str) -> list[int]:
+        if not isinstance(prompt, str):
+            raise ValueError(f"plain prompt must be a str, got {type(prompt).__name__}")
+        encode = getattr(self._tokenizer, "encode", None)
+        if callable(encode):
+            ids = encode(prompt)
+        elif callable(self._tokenizer):
+            out = self._tokenizer(prompt)
+            ids = out["input_ids"] if hasattr(out, "keys") and "input_ids" in out else out
+        else:
+            raise ValueError("tokenizer has neither encode() nor __call__()")
+        return [int(i) for i in ids]
+
+    def _encode_chat(
         self,
         messages: list[dict[str, str]],
         *,
+        add_generation_prompt: bool,
+        template_kwargs: dict[str, Any],
+    ) -> list[int]:
+        if not isinstance(getattr(self._tokenizer, "chat_template", None), str):
+            raise ValueError("the tokenizer has no chat template; cannot use chat_template input mode")
+        prompt = self._tokenizer.apply_chat_template(
+            messages, add_generation_prompt=add_generation_prompt, tokenize=True, **template_kwargs
+        )
+        if hasattr(prompt, "keys") and "input_ids" in prompt:  # BatchEncoding
+            prompt = prompt["input_ids"]
+        return [int(i) for i in prompt]
+
+    # ---- capture ---------------------------------------------------------------------------
+    def _capture(
+        self,
+        *,
+        requested_format: str,
+        messages: list[dict[str, str]] | None,
+        prompt: str | None,
         positions: Sequence[CapturePosition],
-        max_tokens: int = 1024,
-        seed: int = DEFAULT_SEED,
-        enable_thinking: bool | None = None,
+        max_tokens: int,
+        seed: int,
+        enable_thinking: bool | None,
+        add_generation_prompt: bool | None,
     ) -> HfCudaCaptureResult:
         snapshot = resolve_snapshot(self.model_id, self._snapshot_dir)
+        rev = self.revision or (snapshot_revision(snapshot) if snapshot else None)
         template_kwargs: dict[str, Any] = {} if enable_thinking is None else {"enable_thinking": enable_thinking}
         base: dict[str, Any] = {
             "model_ref": self.model_id,
-            "revision": self.revision or (snapshot_revision(snapshot) if snapshot else None),
+            "revision": rev,
             "sampler": {"kind": "greedy", "seed": seed, "dtype": "bfloat16", "batch_size": 1},
             "max_tokens": max_tokens,
             "chat_template_kwargs": template_kwargs,
+            "prompt_format": requested_format,
+            "add_generation_prompt": add_generation_prompt if requested_format == PROMPT_FORMAT_CHAT else None,
             "torch_version": _version("torch"),
             "transformers_version": _version("transformers"),
         }
@@ -426,13 +610,15 @@ class HfCudaCaptureProvider:
         except Exception as exc:
             return HfCudaCaptureResult(ok=False, text="", error=str(exc), failure_kind=LOAD_FAILED, **base)
         eos = self._eos_ids()
+        manifest = weights_manifest(snapshot, revision=rev, cache_dir=self._hash_cache_dir) if snapshot else None
         base.update(
             device=self._device,
             cuda_version=self._cuda_version,
             load_seconds=self._load_seconds,
-            chat_template_sha256=self.chat_template_sha256(),
+            tokenizer_revision=self._tokenizer_revision(rev),
             tokenizer_sha256=tokenizer_sha256(snapshot) if snapshot else None,
-            weights_sha256=weights_sha256(snapshot, self._hash_cache_dir) if snapshot else None,
+            weights_manifest=manifest,
+            weights_sha256=str(manifest["checkpoint_manifest_sha256"]) if manifest is not None else None,
             eos_ids=sorted(eos),
             hidden_size=self.hidden_size(),
         )
@@ -442,17 +628,27 @@ class HfCudaCaptureProvider:
             )
         engine: Any = None
         try:
-            if not isinstance(getattr(self._tokenizer, "chat_template", None), str):
-                # A base model has no chat template; nothing is guessed (no fallback prompt format).
-                raise ValueError("the tokenizer has no chat template (base model?); use a plain-prompt path")
-            prompt = self._tokenizer.apply_chat_template(
-                messages, add_generation_prompt=True, tokenize=True, **template_kwargs
-            )
-            if hasattr(prompt, "keys") and "input_ids" in prompt:  # BatchEncoding
-                prompt = prompt["input_ids"]
-            prompt_ids = [int(i) for i in prompt]
+            if self.profile is None:
+                raise ValueError("model profile / prompt_format is not specified; no fallback")
+            if self.profile.prompt_format != requested_format:
+                raise ValueError(
+                    f"input mode {requested_format!r} conflicts with model profile "
+                    f"{self.profile.kind!r} ({self.profile.prompt_format!r}); no fallback"
+                )
+            if requested_format == PROMPT_FORMAT_CHAT:
+                assert messages is not None
+                add_gen = True if add_generation_prompt is None else bool(add_generation_prompt)
+                prompt_ids = self._encode_chat(messages, add_generation_prompt=add_gen, template_kwargs=template_kwargs)
+                base["chat_template_sha256"] = self.chat_template_sha256()
+                base["add_generation_prompt"] = add_gen
+            else:
+                assert prompt is not None
+                base["chat_template_sha256"] = None
+                prompt_ids = self._encode_plain(prompt)
             base["special_tokens_in"] = special_tokens_in(prompt_ids, tokenizer_special_ids(self._tokenizer))
-            base["prompt_ids_sha256"] = input_ids_sha256(prompt_ids)
+            prompt_hash = input_ids_sha256(prompt_ids)
+            base["prompt_ids_sha256"] = prompt_hash
+            base["input_token_ids_sha256"] = prompt_hash
             used = check_positions(positions, self.n_layers() or 10**9)
             engine = (self._engine_factory or self._default_engine)(self._model, used)
             base["positions"] = [
@@ -488,6 +684,46 @@ class HfCudaCaptureProvider:
             **base,
         )
 
+    def capture_chat(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        positions: Sequence[CapturePosition],
+        max_tokens: int = 1024,
+        seed: int = DEFAULT_SEED,
+        enable_thinking: bool | None = None,
+        add_generation_prompt: bool = True,
+    ) -> HfCudaCaptureResult:
+        return self._capture(
+            requested_format=PROMPT_FORMAT_CHAT,
+            messages=messages,
+            prompt=None,
+            positions=positions,
+            max_tokens=max_tokens,
+            seed=seed,
+            enable_thinking=enable_thinking,
+            add_generation_prompt=add_generation_prompt,
+        )
+
+    def capture_plain(
+        self,
+        prompt: str,
+        *,
+        positions: Sequence[CapturePosition],
+        max_tokens: int = 1024,
+        seed: int = DEFAULT_SEED,
+    ) -> HfCudaCaptureResult:
+        return self._capture(
+            requested_format=PROMPT_FORMAT_PLAIN,
+            messages=None,
+            prompt=prompt,
+            positions=positions,
+            max_tokens=max_tokens,
+            seed=seed,
+            enable_thinking=None,
+            add_generation_prompt=None,
+        )
+
     def _default_engine(self, model: Any, positions: Sequence[CapturePosition]) -> Engine:  # pragma: no cover
         return HfCudaEngine(model, positions, self.hooks)
 
@@ -495,6 +731,10 @@ class HfCudaCaptureProvider:
 __all__ = [
     "HOOK_CONFIGS",
     "KINDS",
+    "MODEL_KIND_PROMPT_FORMAT",
+    "PROMPT_FORMAT_CHAT",
+    "PROMPT_FORMAT_PLAIN",
+    "PROMPT_FORMATS",
     "ROW_RULES",
     "ROW_RULE_TEXT",
     "CapturePosition",
@@ -503,7 +743,11 @@ __all__ = [
     "HfCudaCaptureResult",
     "HfCudaEngine",
     "HookConfig",
+    "ModelProfile",
     "check_positions",
+    "profile_for_kind",
     "resolve_path",
     "run_greedy_capture_loop",
+    "weights_manifest",
+    "weights_sha256",
 ]

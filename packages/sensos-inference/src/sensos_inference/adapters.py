@@ -440,6 +440,7 @@ class HfCudaAdapter:
         self._dimension = dimension
         self._observed_state_dtype: str | None = None
         self._last_capture: ObservationCapture | None = None
+        self._last_result: Any = None
 
     def capabilities(self) -> CaptureCapabilities:
         native = self._observed_state_dtype if self._observed_state_dtype is not None else UNKNOWN
@@ -456,6 +457,24 @@ class HfCudaAdapter:
     def capabilities_phase(self) -> str:
         return "post_capture" if self._observed_state_dtype is not None else "pre_capture"
 
+    def _finish_capture(
+        self,
+        result: Any,
+        caps: CaptureCapabilities,
+        *,
+        model_build_id: str,
+        compute_environment: str,
+    ) -> ObservationCapture:
+        capture = from_hf_cuda(
+            result, model_build_id=model_build_id, compute_environment=compute_environment
+        )
+        ensure_valid(validate_capture(capture, caps))
+        if isinstance(capture.state_dtype, str) and capture.state_dtype != UNKNOWN:
+            self._observed_state_dtype = capture.state_dtype
+        self._last_capture = capture
+        self._last_result = result
+        return capture
+
     def capture(
         self,
         messages: list[dict[str, str]],
@@ -471,47 +490,85 @@ class HfCudaAdapter:
         result = self._provider.capture_chat(
             messages, positions=positions, max_tokens=request.max_tokens, **sampling
         )
-        capture = from_hf_cuda(
-            result, model_build_id=model_build_id, compute_environment=compute_environment
+        return self._finish_capture(
+            result, caps, model_build_id=model_build_id, compute_environment=compute_environment
         )
-        ensure_valid(validate_capture(capture, caps))
-        if isinstance(capture.state_dtype, str) and capture.state_dtype != UNKNOWN:
-            self._observed_state_dtype = capture.state_dtype
-        self._last_capture = capture
-        return capture
+
+    def capture_plain(
+        self,
+        prompt: str,
+        request: CaptureRequest,
+        *,
+        model_build_id: str,
+        compute_environment: str,
+    ) -> ObservationCapture:
+        caps = self._validation_capabilities()
+        ensure_valid(validate_request(request, caps))
+        sampling = _sampling_kwargs(request.sampling, _HF_CUDA_SAMPLING_KEYS)
+        positions = _positions_from_request(request.points, "hf_cuda")
+        result = self._provider.capture_plain(
+            prompt, positions=positions, max_tokens=request.max_tokens, **sampling
+        )
+        return self._finish_capture(
+            result, caps, model_build_id=model_build_id, compute_environment=compute_environment
+        )
 
     def origin_facts(self) -> dict[str, Any]:
         model_ref = getattr(self._provider, "model_id", None)
         revision = getattr(self._provider, "revision", None)
         weights = torch_v = transformers_v = cuda_v = device = None
+        prompt_format = tokenizer_revision = input_token_ids_sha256 = None
+        chat_template_sha256 = add_generation_prompt = weights_manifest = None
         stored = self._last_capture
         if stored is not None:
             model_ref = stored.provenance.model_ref
             revision = stored.provenance.revision
             weights = stored.provenance.weights_sha256
+            input_token_ids_sha256 = stored.provenance.prompt_ids_sha256
+            chat_template_sha256 = stored.provenance.chat_template_sha256
             runtime = stored.provenance.runtime
             torch_v = runtime.get("torch")
             transformers_v = runtime.get("transformers")
             cuda_v = runtime.get("cuda")
             device = runtime.get("device")
-        return {
-            "origin": {
-                "capture": _capture_origin(_HF_CUDA_ADAPTER),
-                "runtime": {
-                    "backend": "cuda",
-                    "torch": _origin_leaf(_str_or_unknown(torch_v, "origin.runtime.torch")),
-                    "transformers": _origin_leaf(_str_or_unknown(transformers_v, "origin.runtime.transformers")),
-                    "cuda": _origin_leaf(_str_or_unknown(cuda_v, "origin.runtime.cuda")),
-                    "device": _origin_leaf(_str_or_unknown(device, "origin.runtime.device")),
-                    "python": platform.python_version(),
-                },
-                # The GPU is the hardware; the host sysctl label of the MLX adapters does not apply.
-                "hardware": _origin_leaf(_str_or_unknown(device, "origin.hardware")),
-                "quantization": _origin_leaf(_quantization_from_hf_snapshot(_snapshot_dir(self._provider))),
-                "model": _origin_leaf(_str_or_unknown(model_ref, "origin.model")),
-                "revision": _origin_leaf(_str_or_unknown(revision, "origin.revision")),
-                "weights_sha256": _origin_leaf(_str_or_unknown(weights, "origin.weights_sha256")),
+        res = self._last_result
+        if res is not None:
+            prompt_format = getattr(res, "prompt_format", None)
+            tokenizer_revision = getattr(res, "tokenizer_revision", None)
+            input_token_ids_sha256 = getattr(res, "input_token_ids_sha256", None) or input_token_ids_sha256
+            add_generation_prompt = getattr(res, "add_generation_prompt", None)
+            weights_manifest = getattr(res, "weights_manifest", None)
+        origin: dict[str, Any] = {
+            "capture": _capture_origin(_HF_CUDA_ADAPTER),
+            "runtime": {
+                "backend": "cuda",
+                "torch": _origin_leaf(_str_or_unknown(torch_v, "origin.runtime.torch")),
+                "transformers": _origin_leaf(_str_or_unknown(transformers_v, "origin.runtime.transformers")),
+                "cuda": _origin_leaf(_str_or_unknown(cuda_v, "origin.runtime.cuda")),
+                "device": _origin_leaf(_str_or_unknown(device, "origin.runtime.device")),
+                "python": platform.python_version(),
             },
+            # The GPU is the hardware; the host sysctl label of the MLX adapters does not apply.
+            "hardware": _origin_leaf(_str_or_unknown(device, "origin.hardware")),
+            "quantization": _origin_leaf(_quantization_from_hf_snapshot(_snapshot_dir(self._provider))),
+            "model": _origin_leaf(_str_or_unknown(model_ref, "origin.model")),
+            "revision": _origin_leaf(_str_or_unknown(revision, "origin.revision")),
+            "weights_sha256": _origin_leaf(_str_or_unknown(weights, "origin.weights_sha256")),
+            "prompt_format": _origin_leaf(_str_or_unknown(prompt_format, "origin.prompt_format")),
+            "tokenizer_revision": _origin_leaf(_str_or_unknown(tokenizer_revision, "origin.tokenizer_revision")),
+            "input_token_ids_sha256": _origin_leaf(
+                _str_or_unknown(input_token_ids_sha256, "origin.input_token_ids_sha256")
+            ),
+            "add_generation_prompt": add_generation_prompt,
+        }
+        if prompt_format == "chat_template":
+            origin["chat_template_sha256"] = _origin_leaf(
+                _str_or_unknown(chat_template_sha256, "origin.chat_template_sha256")
+            )
+        if weights_manifest is not None:
+            origin["weights_manifest"] = weights_manifest
+        return {
+            "origin": origin,
             "capabilities_phase": self.capabilities_phase,
             "observed_state_dtype": self._observed_state_dtype,
             "version_policy": "package_version_only",

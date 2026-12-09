@@ -836,7 +836,7 @@ def hf_cuda_capabilities(*, n_layers: int, dimension: int, native_dtype: str = U
         runtime="hf-cuda",
         dimension=dimension,
         points=points,
-        row_rule=_frozen({p: _QWEN_ROW_RULE[p.split(":", 1)[0]] for p in points}),
+        row_rule=_frozen({p: _QWEN_ROW_RULE[p.split(":", 1)[0]] for p in points}),  # TODO: consolidate to backend-agnostic row_rule names in a future contract update.
         final_norm_applied=_frozen({p: p == "final_norm" for p in points}),
         delivery="per-request",
         native_dtype=native_dtype,
